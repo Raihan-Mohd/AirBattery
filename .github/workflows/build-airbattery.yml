@@ -26,7 +26,7 @@ jobs:
             ENABLE_HARDENED_RUNTIME=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
       - name: Verify and package
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           app="$RUNNER_TEMP/AirBattery-build/Build/Products/Release/AirBattery.app"
           stage="$RUNNER_TEMP/AirBattery-disk"
           test -f "$app/Contents/Resources/Assets.car"
@@ -34,7 +34,10 @@ jobs:
           test -x "$app/Contents/Library/LoginItems/AirBatteryHelper.app/Contents/MacOS/AirBatteryHelper"
           test -x "$app/Contents/PlugIns/AirBatteryWidgetExtension.appex/Contents/MacOS/AirBatteryWidgetExtension"
           test -x "$app/Contents/Resources/libimobiledevice/bin/ideviceinfo"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/AirBattery"
+          architectures="$(lipo -archs "$app/Contents/MacOS/AirBattery")"
+          for architecture in arm64 x86_64; do
+            [[ " $architectures " == *" $architecture "* ]]
+          done
           codesign --verify --deep --strict "$app"
           mkdir -p "$stage"
           ditto "$app" "$stage/AirBattery.app"
