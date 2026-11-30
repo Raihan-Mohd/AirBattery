@@ -1,0 +1,42 @@
+name: Build AirBattery for Mac
+on:
+  push:
+    branches: [device-batteries-ready]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build AirBattery
+        run: |
+          xcodebuild -version
+          xcodebuild -project AirBattery.xcodeproj -scheme AirBattery -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/airbattery-build" -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+      - name: Sign and check the app
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/airbattery-build/Build/Products/Release/AirBattery.app"
+          widget="$app/Contents/PlugIns/AirBatteryWidgetExtension.appex"
+          test -d "$widget"
+          test -x "$app/Contents/Resources/libimobiledevice/bin/ideviceinfo"
+          codesign --force --deep --sign - "$app"
+          codesign --force --sign - --entitlements widget/widget.entitlements "$widget"
+          helper="$app/Contents/Library/LoginItems/AirBatteryHelper.app"
+          if [ -d "$helper" ]; then
+            codesign --force --sign - --entitlements AirBatteryHelper/AirBatteryHelper.entitlements "$helper"
+          fi
+          codesign --force --sign - "$app"
+          codesign --verify --strict --deep "$app"
+          mkdir -p "$RUNNER_TEMP/airbattery-package"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/airbattery-package/AirBattery.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirBattery-Apple-Silicon
+          path: ${{ runner.temp }}/airbattery-package/AirBattery.zip
+          if-no-files-found: error
