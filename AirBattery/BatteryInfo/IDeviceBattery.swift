@@ -8,7 +8,10 @@ import SwiftUI
 import Foundation
 
 class IDeviceBattery {
-    static var shared: IDeviceBattery = IDeviceBattery()
+    static let shared = IDeviceBattery()
+    private let scanLock = NSLock()
+    private var scanPending = false
+    private let scanQueue = DispatchQueue(label: "AirBattery.mobile-device-scan", qos: .utility)
     
     //var scanTimer: Timer?
     @AppStorage("readPencil") var readPencil = false
@@ -23,9 +26,21 @@ class IDeviceBattery {
     }
     
     @objc func scanDevices() {
-        Thread.detachNewThread {
-            if !self.readIDevice { return }
-            self.getIDeviceBattery()
+        scanLock.lock()
+        guard !scanPending else {
+            scanLock.unlock()
+            return
+        }
+        scanPending = true
+        scanLock.unlock()
+
+        scanQueue.async { [self] in
+            defer {
+                scanLock.lock()
+                scanPending = false
+                scanLock.unlock()
+            }
+            if readIDevice { getIDeviceBattery() }
         }
     }
     
@@ -46,8 +61,8 @@ class IDeviceBattery {
     }
     
     func getIDeviceBattery() {
-        if let result = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/idevice_id", arguments: ["-n"]) {
-            for id in result.components(separatedBy: .newlines) {
+        if let result = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/idevice_id", arguments: ["-n"], timeout: 15) {
+            for id in result.split(whereSeparator: \.isNewline).map(String.init) {
                 if let d = AirBatteryModel.getByID(id) {
                     if (Double(Date().timeIntervalSince1970) - d.lastUpdate) > Double(60 * updateInterval) { writeBatteryInfo(id, "-n") }
                     getPencil(d: d, type: "-n")
@@ -56,8 +71,8 @@ class IDeviceBattery {
                 }
             }
         }
-        if let result = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/idevice_id", arguments: ["-l"]) {
-            for id in result.components(separatedBy: .newlines) {
+        if let result = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/idevice_id", arguments: ["-l"], timeout: 15) {
+            for id in result.split(whereSeparator: \.isNewline).map(String.init) {
                 if let d = AirBatteryModel.getByID(id) {
                     if (Double(Date().timeIntervalSince1970) - d.lastUpdate) > Double(60 * updateInterval) { writeBatteryInfo(id, "") }
                     getPencil(d: d)
@@ -69,32 +84,59 @@ class IDeviceBattery {
     }
     
     func writeBatteryInfo(_ id: String, _ connectType: String) {
-        //print("ℹ️ Getting Battery Info for \(id)")
-        let lastUpdate = Date().timeIntervalSince1970
-        if connectType == "" { _ = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/wificonnection", arguments: ["-u", id, "true"]) }
-        if let deviceInfo = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/ideviceinfo", arguments: [connectType, "-u", id]){
-            let i = deviceInfo.components(separatedBy: .newlines)
-            if let deviceName = i.filter({ $0.contains("DeviceName") }).first?.components(separatedBy: ": ").last,
-               let model = i.filter({ $0.contains("ProductType") }).first?.components(separatedBy: ": ").last,
-               let type = i.filter({ $0.contains("DeviceClass") }).first?.components(separatedBy: ": ").last {
-                if let batteryInfo = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/ideviceinfo", arguments: [connectType, "-u", id, "-q", "com.apple.mobile.battery"]) {
-                    let b = batteryInfo.components(separatedBy: .newlines)
-                    if let level = b.filter({ $0.contains("BatteryCurrentCapacity") }).first?.components(separatedBy: ": ").last,
-                       let charging = b.filter({ $0.contains("BatteryIsCharging") }).first!.components(separatedBy: ": ").last {
-                        AirBatteryModel.updateDevice(Device(deviceID: id, deviceType: type, deviceName: deviceName, deviceModel: model, batteryLevel: Int(level)!, isCharging: Bool(charging)! ? 1 : 0, lastUpdate: lastUpdate))
-                        if let watchInfo = process(path: "\(Bundle.main.resourcePath!)/libimobiledevice/bin/comptest", arguments: [id]) {
-                            let w = watchInfo.components(separatedBy: .newlines)
-                            if let watchID = w.filter({ $0.contains("Checking watch") }).first?.components(separatedBy: " ").last,
-                               let watchName = w.filter({ $0.contains("DeviceName") }).first?.components(separatedBy: ": ").last,
-                               let watchModel = w.filter({ $0.contains("ProductType") }).first?.components(separatedBy: ": ").last,
-                               let watchLevel = w.filter({ $0.contains("BatteryCurrentCapacity") }).first?.components(separatedBy: ": ").last,
-                               let watchCharging = w.filter({ $0.contains("BatteryIsCharging") }).first?.components(separatedBy: ": ").last {
-                                AirBatteryModel.updateDevice(Device(deviceID: watchID, deviceType: "Watch", deviceName: watchName, deviceModel: watchModel, batteryLevel: Int(watchLevel)!, isCharging: Bool(watchCharging)! ? 1 : 0, parentName: deviceName, lastUpdate: lastUpdate))
-                            }
-                        }
-                    }
-                }
-            }
+        guard !id.isEmpty, let resources = Bundle.main.resourceURL else { return }
+        let tools = resources.appendingPathComponent("libimobiledevice/bin")
+        func run(_ tool: String, _ arguments: [String]) -> String? {
+            process(path: tools.appendingPathComponent(tool).path, arguments: arguments, timeout: 15)
+        }
+        let connection = (connectType.isEmpty ? [] : [connectType]) + ["-u", id]
+        if connectType.isEmpty {
+            _ = run("wificonnection", ["-u", id, "true"])
+        }
+        guard let info = run("ideviceinfo", connection),
+              let name = Self.field("DeviceName", in: info),
+              let model = Self.field("ProductType", in: info),
+              let type = Self.field("DeviceClass", in: info),
+              let battery = run("ideviceinfo", connection + ["-q", "com.apple.mobile.battery"]),
+              let level = Self.level(in: battery) else { return }
+
+        let now = Date().timeIntervalSince1970
+        AirBatteryModel.updateDevice(Device(deviceID: id, deviceType: type, deviceName: name,
+                                            deviceModel: model, batteryLevel: level,
+                                            isCharging: Self.charging(in: battery), lastUpdate: now))
+
+        guard let watch = run("comptest", [id]),
+              let watchID = watch.split(whereSeparator: \.isNewline)
+                  .first(where: { $0.contains("Checking watch") })?.split(whereSeparator: \.isWhitespace).last,
+              let watchName = Self.field("DeviceName", in: watch),
+              let watchModel = Self.field("ProductType", in: watch),
+              let watchLevel = Self.level(in: watch) else { return }
+        AirBatteryModel.updateDevice(Device(deviceID: String(watchID), deviceType: "Watch",
+                                            deviceName: watchName, deviceModel: watchModel,
+                                            batteryLevel: watchLevel, isCharging: Self.charging(in: watch),
+                                            parentName: name, lastUpdate: now))
+    }
+
+    static func field(_ key: String, in report: String) -> String? {
+        for line in report.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard fields.count == 2, fields[0].trimmingCharacters(in: .whitespaces) == key else { continue }
+            let value = fields[1].trimmingCharacters(in: .whitespaces)
+            return value.isEmpty ? nil : value
+        }
+        return nil
+    }
+
+    static func level(in report: String) -> Int? {
+        guard let value = field("BatteryCurrentCapacity", in: report),
+              let level = Int(value), (0...100).contains(level) else { return nil }
+        return level
+    }
+
+    private static func charging(in report: String) -> Int {
+        switch field("BatteryIsCharging", in: report)?.lowercased() {
+        case "true", "1": return 1
+        default: return 0
         }
     }
 }

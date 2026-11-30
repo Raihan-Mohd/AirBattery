@@ -213,7 +213,7 @@ public func process(path: String, arguments: [String], timeout: Int = 0) -> Stri
     let task = Process()
     task.launchPath = path
     task.arguments = arguments
-    task.standardError = Pipe()
+    task.standardError = FileHandle.nullDevice
 
     let outputPipe = Pipe()
     defer { outputPipe.fileHandleForReading.closeFile() }

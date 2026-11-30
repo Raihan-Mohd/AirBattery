@@ -54,41 +54,54 @@ struct Device: Hashable, Codable {
 }
 
 class AirBatteryModel {
-    static var lock = false
-    static var Devices: [Device] = []
+    private static let devicesLock = NSLock()
+    private static let snapshotWriteLock = NSLock()
+    private static var devices: [Device] = []
     static let machineType = ud.string(forKey: "machineType") ?? "Mac"
     static let key = "com.lihaoyun6.AirBattery.widget"
-    
+
     static func updateDevice(_ device: Device) {
-        //let blockedItems = (ud.object(forKey: "blockedDevices") as? [String]) ?? [String]()
-        //if blockedItems.contains(device.deviceName) { return }
-        if lock { return }
-        lock = true
-        //self.Devices.removeAll(where: {blockedItems.contains($0.deviceName)})
-        if let index = self.Devices.firstIndex(where: { $0.deviceName == device.deviceName }) {
-            self.Devices[index] = device
+        devicesLock.lock()
+        defer { devicesLock.unlock() }
+
+        let index = devices.firstIndex {
+            if !$0.deviceID.isEmpty, !device.deviceID.isEmpty {
+                return $0.deviceID.caseInsensitiveCompare(device.deviceID) == .orderedSame
+                    && ($0.deviceType == device.deviceType || !$0.deviceType.hasPrefix("ap_") && !device.deviceType.hasPrefix("ap_"))
+            }
+            return $0.deviceName == device.deviceName && $0.deviceType == device.deviceType
+                && $0.parentName == device.parentName
+        }
+        if let index {
+            guard device.lastUpdate >= devices[index].lastUpdate || device.lastUpdate == 0 else { return }
+            devices[index] = device
         } else {
-            self.Devices.append(device)
+            devices.append(device)
         }
-        lock = false
     }
-    
+
     static func hideDevice(_ name: String) {
-        for index in Devices.indices {
-            if Devices[index].deviceName == name {
-                Devices[index].isHidden = true
-            }
-        }
+        setHidden(true, for: name)
     }
-    
+
     static func unhideDevice(_ name: String) {
-        for index in Devices.indices {
-            if Devices[index].deviceName == name {
-                Devices[index].isHidden = false
-            }
+        setHidden(false, for: name)
+    }
+
+    private static func setHidden(_ hidden: Bool, for name: String) {
+        devicesLock.lock()
+        defer { devicesLock.unlock() }
+        for index in devices.indices where devices[index].deviceName == name {
+            devices[index].isHidden = hidden
         }
     }
-    
+
+    private static func snapshot() -> [Device] {
+        devicesLock.lock()
+        defer { devicesLock.unlock() }
+        return devices
+    }
+
     static func getBlackList() -> [Device] {
         let blackList = (ud.object(forKey: "blackList") ?? []) as! [String]
         let devices = getAll(noFilter: true)
@@ -100,7 +113,8 @@ class AirBatteryModel {
         let disappearTime = (ud.object(forKey: "disappearTime") ?? 20) as! Int
         let blackList = (ud.object(forKey: "blackList") ?? []) as! [String]
         let now = Double(Date().timeIntervalSince1970)
-        var list = (reverse ? Array(Devices.reversed()) : Devices).filter { (now - $0.lastUpdate < Double(disappearTime * 60)) }
+        let currentDevices = snapshot()
+        var list = (reverse ? Array(currentDevices.reversed()) : currentDevices).filter { (now - $0.lastUpdate < Double(disappearTime * 60)) }
         if !noFilter { list = list.filter { !blackList.contains($0.deviceName) && !$0.isHidden } }
         var newList: [Device] = list.filter({ $0.parentName == thisMac })
         for d in list {
@@ -150,8 +164,9 @@ class AirBatteryModel {
         return url
     }
     
-    static func writeData(){
-        //let showMac = ud.object(forKey: "showMacOnWidget") as? Bool ?? true
+    static func writeData() {
+        snapshotWriteLock.lock()
+        defer { snapshotWriteLock.unlock() }
         let revList = ud.object(forKey: "revListOnWidget") as? Bool ?? false
         
         var devices = getAll(reverse: revList)
@@ -159,7 +174,9 @@ class AirBatteryModel {
         if ibStatus.hasBattery { devices.insert(ib2ab(ibStatus), at: 0) }
         do {
             let jsonData = try JSONEncoder().encode(devices)
-            try jsonData.write(to: getJsonURL())
+            let url = getJsonURL()
+            try fd.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try jsonData.write(to: url, options: .atomic)
         } catch {
             print("Write JSON error：\(error)")
         }

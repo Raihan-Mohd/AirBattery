@@ -25,6 +25,7 @@ jobs:
           widget="$app/Contents/PlugIns/AirBatteryWidgetExtension.appex"
           test -d "$widget"
           test -x "$app/Contents/Resources/libimobiledevice/bin/ideviceinfo"
+          /usr/libexec/PlistBuddy -c 'Add :AirBatteryLocalBuild bool true' "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"
           codesign --force --sign - --entitlements widget/widget.entitlements "$widget"
           helper="$app/Contents/Library/LoginItems/AirBatteryHelper.app"
