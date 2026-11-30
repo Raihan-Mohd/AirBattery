@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -17,15 +17,19 @@ jobs:
           xcodebuild -version
           xcodebuild -project AirBattery.xcodeproj -scheme AirBattery -configuration Release \
             -derivedDataPath "$RUNNER_TEMP/airbattery-build" -onlyUsePackageVersionsFromResolvedFile \
-            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build
       - name: Sign and check the app
         run: |
           set -euo pipefail
           app="$RUNNER_TEMP/airbattery-build/Build/Products/Release/AirBattery.app"
           widget="$app/Contents/PlugIns/AirBatteryWidgetExtension.appex"
           test -d "$widget"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/AirBattery"
           test -x "$app/Contents/Resources/libimobiledevice/bin/ideviceinfo"
           /usr/libexec/PlistBuddy -c 'Add :AirBatteryLocalBuild bool true' "$app/Contents/Info.plist"
+          find "$app/Contents/Resources/libimobiledevice" -type f -print0 | while IFS= read -r -d '' binary; do
+            if file -b "$binary" | grep -q 'Mach-O'; then codesign --force --sign - "$binary"; fi
+          done
           codesign --force --deep --sign - "$app"
           codesign --force --sign - --entitlements widget/widget.entitlements "$widget"
           helper="$app/Contents/Library/LoginItems/AirBatteryHelper.app"
