@@ -5,6 +5,7 @@
 //  Created by apple on 2024/2/9.
 //
 import SwiftUI
+import Darwin
 import CryptoKit
 import SystemConfiguration
 import UserNotifications
@@ -211,28 +212,13 @@ struct RoundedCornersShape: Shape {
 
 public func process(path: String, arguments: [String], timeout: Int = 0) -> String? {
     let task = Process()
-    task.launchPath = path
+    task.executableURL = URL(fileURLWithPath: path)
     task.arguments = arguments
-    task.standardError = Pipe()
+    task.standardError = FileHandle.nullDevice
 
     let outputPipe = Pipe()
     defer { outputPipe.fileHandleForReading.closeFile() }
     task.standardOutput = outputPipe
-
-    if timeout != 0 {
-        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(timeout)) {
-            if task.isRunning {
-                task.terminate()
-                // Escalate if still running shortly after terminate
-                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(400)) {
-                    if task.isRunning {
-                        let pid = task.processIdentifier
-                        _ = process(path: "/bin/kill", arguments: ["-9", String(pid)], timeout: 1)
-                    }
-                }
-            }
-        }
-    }
 
     do {
         try task.run()
@@ -241,12 +227,38 @@ public func process(path: String, arguments: [String], timeout: Int = 0) -> Stri
         return nil
     }
 
+    // Shell commands can leave a child holding stdout open. Signal the whole
+    // process group when Foundation created a separate group for the command.
+    let pid = task.processIdentifier
+    let group = getpgid(pid) == pid ? -pid : nil
+    let terminate = DispatchWorkItem {
+        if let group {
+            kill(group, SIGTERM)
+        } else if task.isRunning {
+            task.terminate()
+        }
+    }
+    let forceTerminate = DispatchWorkItem {
+        if let group {
+            kill(group, SIGKILL)
+        } else if task.isRunning {
+            kill(pid, SIGKILL)
+        }
+    }
+    if timeout > 0 {
+        let deadline = DispatchTime.now() + .seconds(timeout)
+        DispatchQueue.global().asyncAfter(deadline: deadline, execute: terminate)
+        DispatchQueue.global().asyncAfter(deadline: deadline + .milliseconds(400), execute: forceTerminate)
+    }
+    defer {
+        terminate.cancel()
+        forceTerminate.cancel()
+    }
     let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-    let output = String(decoding: outputData, as: UTF8.self)
+    task.waitUntilExit()
+    let output = String(decoding: outputData, as: UTF8.self).trimmingCharacters(in: .newlines)
 
-    if output.isEmpty { return nil }
-
-    return output.trimmingCharacters(in: .newlines)
+    return output.isEmpty ? nil : output
 }
 
 func getMenuBarHeight() -> CGFloat {
@@ -411,10 +423,10 @@ func isGroudIDValid(id: String) -> Bool {
 }
 
 func getMacDeviceType() -> String {
-    guard let result = process(path: "/usr/sbin/system_profiler", arguments: ["SPHardwareDataType", "-json"]) else { return "Mac" }
+    guard let result = process(path: "/usr/sbin/system_profiler", arguments: ["SPHardwareDataType", "-json"], timeout: 5) else { return "Mac" }
     if let json = try? JSONSerialization.jsonObject(with: Data(result.utf8), options: []) as? [String: Any],
        let SPHardwareDataTypeRaw = json["SPHardwareDataType"] as? [Any],
-       let SPHardwareDataType = SPHardwareDataTypeRaw[0] as? [String: Any],
+       let SPHardwareDataType = SPHardwareDataTypeRaw.first as? [String: Any],
        let model = SPHardwareDataType["machine_name"] as? String{
         return model.lowercased().replacingOccurrences(of: " ", with: "")
     }
